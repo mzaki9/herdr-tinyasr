@@ -3,21 +3,26 @@ set -eu
 
 DATA_DIR="${HOME}/.local/share/tinyasr"
 STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/herdr-tinyasr"
-PID_FILE="${STATE_DIR}/rec.pid"
-WAV_FILE="${STATE_DIR}/rec.wav"
+WORKER_PID_FILE="${STATE_DIR}/worker.pid"
+CAP_PID_FILE="${STATE_DIR}/cap.pid"
+ACTIVE_MODE_FILE="${STATE_DIR}/active_mode"
 PARTIAL_FILE="${STATE_DIR}/partial.txt"
+CLIP_OUT_FILE="${STATE_DIR}/clip.out"
+FIFO_FILE="${STATE_DIR}/audio.fifo"
+LOG_FILE="${STATE_DIR}/live.log"
 LANG_FILE="${DATA_DIR}/lang"
 MODE_FILE="${DATA_DIR}/mode"
-BIN="${DATA_DIR}/run_tinyasr"
-STREAM_BIN="${DATA_DIR}/stream_tinyasr"
+BIN="${DATA_DIR}/herdr_tinyasr"
 VAD="${DATA_DIR}/silero_vad.onnx"
-OS="$(uname -s 2>/dev/null || printf 'Linux')"
 
-available_langs() {
+AVAIL_LANGS=""
+load_avail_langs() {
+  [ -n "$AVAIL_LANGS" ] && return 0
   found=""
   for f in "$DATA_DIR"/*.tzf; do
     [ -e "$f" ] || continue
-    base="$(basename "$f" .tzf)"
+    base="${f##*/}"
+    base="${base%.tzf}"
     old_ifs="$IFS"
     IFS='-'
     for code in $base; do
@@ -30,9 +35,9 @@ available_langs() {
     IFS="$old_ifs"
   done
   if [ -z "$found" ]; then
-    printf 'en'
+    AVAIL_LANGS="en"
   else
-    printf '%s' "$found"
+    AVAIL_LANGS="$found"
   fi
 }
 
@@ -40,7 +45,8 @@ model_for() {
   target="$1"
   for f in "$DATA_DIR"/*.tzf; do
     [ -e "$f" ] || continue
-    base="$(basename "$f" .tzf)"
+    base="${f##*/}"
+    base="${base%.tzf}"
     case "-$base-" in
       *"-$target-"*)
         printf '%s' "$f"
@@ -56,100 +62,195 @@ model_for() {
   return 1
 }
 
+read_trimmed() {
+  [ -r "$1" ] || return 1
+  val=""
+  IFS= read -r val < "$1" || [ -n "$val" ] || return 1
+  val="${val#"${val%%[![:space:]]*}"}"
+  val="${val%"${val##*[![:space:]]}"}"
+  [ -n "$val" ] || return 1
+  printf '%s' "$val"
+}
+
 get_lang() {
-  langs="$(available_langs)"
-  if [ -r "$LANG_FILE" ]; then
-    l="$(tr -d ' \t\r\n' < "$LANG_FILE")"
-    case " $langs " in
-      *" $l "*) printf '%s' "$l"; return ;;
+  load_avail_langs
+  if l="$(read_trimmed "$LANG_FILE")"; then
+    case " $AVAIL_LANGS " in
+      *" $l "*) printf '%s' "$l"; return 0 ;;
     esac
   fi
-  printf '%s' "$langs" | awk '{print $1}'
+  printf '%s' "${AVAIL_LANGS%% *}"
 }
 
 get_mode() {
-  if [ -r "$MODE_FILE" ]; then
-    m="$(tr -d ' \t\r\n' < "$MODE_FILE")"
-    case "$m" in clip|live) printf '%s' "$m"; return ;; esac
+  if m="$(read_trimmed "$MODE_FILE")"; then
+    case "$m" in clip|live) printf '%s' "$m"; return 0 ;; esac
   fi
   printf 'clip'
 }
 
-get_pid() {
-  if [ -r "$PID_FILE" ]; then
-    p="$(tr -d ' \t\r\n' < "$PID_FILE")"
-    case "$p" in ''|*[!0-9]*) return 1 ;; esac
-    if kill -0 "$p" 2>/dev/null; then
-      printf '%s' "$p"
-      return 0
-    fi
+get_pid_file() {
+  p="$(read_trimmed "$1")" || return 1
+  case "$p" in ''|*[!0-9]*) return 1 ;; esac
+  if kill -0 "$p" 2>/dev/null; then
+    printf '%s' "$p"
+    return 0
   fi
   return 1
 }
 
 json_escape() {
-  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\t/\\t/g' | tr '\n' ' '
+  _s="$1"
+  _out=""
+  while :; do
+    case "$_s" in
+      *\\*)
+        _out="${_out}${_s%%\\*}\\\\"
+        _s="${_s#*\\}"
+        ;;
+      *)
+        _out="${_out}${_s}"
+        break
+        ;;
+    esac
+  done
+  _s="$_out"
+  _out=""
+  while :; do
+    case "$_s" in
+      *\"*)
+        _out="${_out}${_s%%\"*}\\\""
+        _s="${_s#*\"}"
+        ;;
+      *)
+        _out="${_out}${_s}"
+        break
+        ;;
+    esac
+  done
+  _tab='	'
+  _s="$_out"
+  _out=""
+  while :; do
+    case "$_s" in
+      *"$_tab"*)
+        _out="${_out}${_s%%"$_tab"*}\\t"
+        _s="${_s#*"$_tab"}"
+        ;;
+      *)
+        _out="${_out}${_s}"
+        break
+        ;;
+    esac
+  done
+  _cr="$(printf '\r')"
+  _nl='
+'
+  _s="$_out"
+  _out=""
+  while :; do
+    case "$_s" in
+      *"$_nl"*)
+        _out="${_out}${_s%%"$_nl"*} "
+        _s="${_s#*"$_nl"}"
+        ;;
+      *)
+        _out="${_out}${_s}"
+        break
+        ;;
+    esac
+  done
+  _s="$_out"
+  _out=""
+  while :; do
+    case "$_s" in
+      *"$_cr"*)
+        _out="${_out}${_s%%"$_cr"*}"
+        _s="${_s#*"$_cr"}"
+        ;;
+      *)
+        _out="${_out}${_s}"
+        break
+        ;;
+    esac
+  done
+  printf '%s' "$_out"
 }
 
 langs_json() {
-  langs="$(available_langs)"
+  load_avail_langs
   out=""
-  for c in $langs; do
+  for c in $AVAIL_LANGS; do
     out="${out}${out:+,}\"$c\""
   done
   printf '[%s]' "$out"
 }
 
+emit_state() {
+  _rec="$1"
+  _lang="$2"
+  _mode="$3"
+  _text="${4:-}"
+  _partial="${5:-}"
+  _err="${6:-}"
+  _esc_t="$(json_escape "$_text")"
+  _esc_p="$(json_escape "$_partial")"
+  _esc_s="$(json_escape "$STATE_DIR")"
+  if [ -n "$_err" ]; then
+    _esc_e="$(json_escape "$_err")"
+    printf '{"recording": %s, "lang": "%s", "mode": "%s", "langs": %s, "state_dir": "%s", "text": "%s", "partial": "%s", "error": "%s"}\n' \
+      "$_rec" "$_lang" "$_mode" "$(langs_json)" "$_esc_s" "$_esc_t" "$_esc_p" "$_esc_e"
+  else
+    printf '{"recording": %s, "lang": "%s", "mode": "%s", "langs": %s, "state_dir": "%s", "text": "%s", "partial": "%s"}\n' \
+      "$_rec" "$_lang" "$_mode" "$(langs_json)" "$_esc_s" "$_esc_t" "$_esc_p"
+  fi
+}
+
+detect_os() {
+  uname -s 2>/dev/null || printf 'Linux'
+}
+
 type_text() {
   msg="$1"
   [ -n "$msg" ] || return 0
-  case "$OS" in
+  _os="$(detect_os)"
+  case "$_os" in
     Darwin)
       osascript -e 'on run argv' -e 'tell application "System Events" to keystroke (item 1 of argv)' -e 'end run' "$msg" 2>/dev/null || true
       ;;
     *)
       if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wtype >/dev/null 2>&1; then
-        wtype "$msg" 2>/dev/null || true
+        wtype -- "$msg" 2>/dev/null || true
       elif command -v xdotool >/dev/null 2>&1; then
         xdotool type --clearmodifiers -- "$msg" 2>/dev/null || true
       elif command -v wtype >/dev/null 2>&1; then
-        wtype "$msg" 2>/dev/null || true
+        wtype -- "$msg" 2>/dev/null || true
       fi
       ;;
   esac
 }
 
-start_clip_record() {
-  rm -f "$WAV_FILE"
-  case "$OS" in
+start_capture_to_fifo() {
+  _os="$(detect_os)"
+  case "$_os" in
     Darwin)
-      nohup ffmpeg -y -loglevel error -f avfoundation -i "${TINYASR_MAC_INPUT:-:0}" -ar 16000 -ac 1 "$WAV_FILE" </dev/null >/dev/null 2>&1 &
+      sh -c 'printf "%s" "$$" > "$1"; shift; exec "$@"' _ "$CAP_PID_FILE" \
+        ffmpeg -loglevel error -f avfoundation -i "${TINYASR_MAC_INPUT:-:0}" -ar 16000 -ac 1 -f f32le - \
+        > "$FIFO_FILE" 2>>"$LOG_FILE" &
       ;;
     *)
       if command -v pw-record >/dev/null 2>&1; then
-        nohup pw-record --rate=16000 --channels=1 --format=s16 "$WAV_FILE" </dev/null >/dev/null 2>&1 &
+        sh -c 'printf "%s" "$$" > "$1"; shift; exec "$@"' _ "$CAP_PID_FILE" \
+          pw-record --raw --rate=16000 --channels=1 --format=f32 --latency=40ms - \
+          > "$FIFO_FILE" 2>>"$LOG_FILE" &
       elif command -v parecord >/dev/null 2>&1; then
-        nohup parecord --rate=16000 --channels=1 --format=s16le --file-format=wav "$WAV_FILE" </dev/null >/dev/null 2>&1 &
+        sh -c 'printf "%s" "$$" > "$1"; shift; exec "$@"' _ "$CAP_PID_FILE" \
+          parecord --raw --rate=16000 --channels=1 --format=float32le --latency-msec=40 \
+          > "$FIFO_FILE" 2>>"$LOG_FILE" &
       else
-        nohup ffmpeg -y -loglevel error -f pulse -i default -ar 16000 -ac 1 "$WAV_FILE" </dev/null >/dev/null 2>&1 &
-      fi
-      ;;
-  esac
-  printf '%s' "$!" > "$PID_FILE"
-}
-
-live_audio_stream() {
-  case "$OS" in
-    Darwin)
-      ffmpeg -loglevel error -f avfoundation -i "${TINYASR_MAC_INPUT:-:0}" -ar 16000 -ac 1 -f f32le -
-      ;;
-    *)
-      if command -v parecord >/dev/null 2>&1; then
-        parecord --raw --rate=16000 --channels=1 --format=float32le --latency-msec=40
-      elif command -v pw-record >/dev/null 2>&1; then
-        pw-record --raw --rate=16000 --channels=1 --format=f32 -
-      else
-        ffmpeg -loglevel error -f pulse -i default -ar 16000 -ac 1 -f f32le -
+        sh -c 'printf "%s" "$$" > "$1"; shift; exec "$@"' _ "$CAP_PID_FILE" \
+          ffmpeg -loglevel error -f pulse -i default -ar 16000 -ac 1 -f f32le - \
+          > "$FIFO_FILE" 2>>"$LOG_FILE" &
       fi
       ;;
   esac
@@ -159,20 +260,21 @@ stop_group() {
   p="$1"
   kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true
   i=0
-  while [ "$i" -lt 30 ] && kill -0 "$p" 2>/dev/null; do
-    sleep 0.05
+  while [ "$i" -lt 40 ] && kill -0 "$p" 2>/dev/null; do
+    sleep 0.02
     i=$((i + 1))
   done
   kill -KILL -- "-$p" 2>/dev/null || true
 }
 
-start_detached_live() {
+start_detached_worker() {
+  _wmode="$1"
   if command -v setsid >/dev/null 2>&1; then
-    nohup setsid "$0" live-worker </dev/null >/dev/null 2>&1 &
+    nohup setsid "$0" "$_wmode" </dev/null >/dev/null 2>&1 &
   else
-    nohup "$0" live-worker </dev/null >/dev/null 2>&1 &
+    nohup "$0" "$_wmode" </dev/null >/dev/null 2>&1 &
   fi
-  printf '%s' "$!" > "$PID_FILE"
+  printf '%s' "$!" > "$WORKER_PID_FILE"
 }
 
 action="${1:-toggle}"
@@ -181,34 +283,33 @@ mode="$(get_mode)"
 
 case "$action" in
   status)
-    if get_pid >/dev/null 2>&1; then rec="true"; else rec="false"; fi
+    if get_pid_file "$WORKER_PID_FILE" >/dev/null 2>&1; then rec="true"; else rec="false"; fi
     partial=""
     if [ "$rec" = "true" ] && [ -r "$PARTIAL_FILE" ]; then
-      partial="$(tr '\n' ' ' < "$PARTIAL_FILE" | cut -c1-120)"
+      partial="$(read_trimmed "$PARTIAL_FILE" || true)"
     fi
-    esc_p="$(json_escape "$partial")"
-    printf '{"recording": %s, "lang": "%s", "mode": "%s", "langs": %s, "text": "", "partial": "%s"}\n' "$rec" "$lang" "$mode" "$(langs_json)" "$esc_p"
+    emit_state "$rec" "$lang" "$mode" "" "$partial"
     ;;
   langs)
     printf '%s\n' "$(langs_json)"
     ;;
   set-lang)
     target="${2:-en}"
-    langs="$(available_langs)"
+    load_avail_langs
     mkdir -p "$DATA_DIR"
-    case " $langs " in
+    case " $AVAIL_LANGS " in
       *" $target "*) printf '%s' "$target" > "$LANG_FILE"; lang="$target" ;;
     esac
-    if get_pid >/dev/null 2>&1; then rec="true"; else rec="false"; fi
-    printf '{"recording": %s, "lang": "%s", "mode": "%s", "langs": %s, "text": ""}\n' "$rec" "$lang" "$mode" "$(langs_json)"
+    if get_pid_file "$WORKER_PID_FILE" >/dev/null 2>&1; then rec="true"; else rec="false"; fi
+    emit_state "$rec" "$lang" "$mode"
     ;;
   toggle-lang)
+    load_avail_langs
     mkdir -p "$DATA_DIR"
-    langs="$(available_langs)"
     first=""
     take_next=0
     nxt=""
-    for c in $langs; do
+    for c in $AVAIL_LANGS; do
       [ -z "$first" ] && first="$c"
       if [ "$take_next" -eq 1 ]; then
         nxt="$c"
@@ -220,106 +321,95 @@ case "$action" in
     done
     [ -z "$nxt" ] && nxt="$first"
     printf '%s' "$nxt" > "$LANG_FILE"
-    if get_pid >/dev/null 2>&1; then rec="true"; else rec="false"; fi
-    printf '{"recording": %s, "lang": "%s", "mode": "%s", "langs": %s, "text": ""}\n' "$rec" "$nxt" "$mode" "$(langs_json)"
+    if get_pid_file "$WORKER_PID_FILE" >/dev/null 2>&1; then rec="true"; else rec="false"; fi
+    emit_state "$rec" "$nxt" "$mode"
     ;;
   toggle-mode)
     mkdir -p "$DATA_DIR"
     if [ "$mode" = "clip" ]; then nxt="live"; else nxt="clip"; fi
     printf '%s' "$nxt" > "$MODE_FILE"
-    if get_pid >/dev/null 2>&1; then rec="true"; else rec="false"; fi
-    printf '{"recording": %s, "lang": "%s", "mode": "%s", "langs": %s, "text": ""}\n' "$rec" "$lang" "$nxt" "$(langs_json)"
+    if get_pid_file "$WORKER_PID_FILE" >/dev/null 2>&1; then rec="true"; else rec="false"; fi
+    emit_state "$rec" "$lang" "$nxt"
+    ;;
+  clip-worker)
+    model="$(model_for "$lang")"
+    mkdir -p "$STATE_DIR"
+    rm -f "$FIFO_FILE" "$CAP_PID_FILE" "$PARTIAL_FILE" "$CLIP_OUT_FILE"
+    mkfifo "$FIFO_FILE"
+    trap 'rm -f "$FIFO_FILE" "$CAP_PID_FILE" "$PARTIAL_FILE" "$WORKER_PID_FILE"' EXIT
+    printf 'CLIP START lang=%s model=%s\n' "$lang" "$model" > "$LOG_FILE"
+    start_capture_to_fifo
+    "$BIN" clip "$model" "$VAD" "$lang" "${TINYASR_THREADS:-0}" "${TINYASR_CLIP_BEAM:-0}" - < "$FIFO_FILE" > "$CLIP_OUT_FILE" 2>>"$LOG_FILE" || true
+    wait 2>/dev/null || true
+    text="$(read_trimmed "$CLIP_OUT_FILE" || true)"
+    if [ -n "$text" ]; then
+      printf 'CLIP TEXT: %s\n' "$text" >> "$LOG_FILE"
+      type_text "${text} "
+    fi
     ;;
   live-worker)
     model="$(model_for "$lang")"
     mkdir -p "$STATE_DIR"
-    log_file="${STATE_DIR}/live.log"
-    rm -f "$PARTIAL_FILE"
-    printf 'START os=%s lang=%s model=%s\n' "$OS" "$lang" "$model" > "$log_file"
-    live_audio_stream 2>>"$log_file" | \
-      "$STREAM_BIN" "$model" "$VAD" "$lang" 4 1 2>>"$log_file" | \
+    rm -f "$FIFO_FILE" "$CAP_PID_FILE" "$PARTIAL_FILE"
+    mkfifo "$FIFO_FILE"
+    trap 'rm -f "$FIFO_FILE" "$CAP_PID_FILE" "$PARTIAL_FILE" "$WORKER_PID_FILE"' EXIT
+    printf 'LIVE START lang=%s model=%s\n' "$lang" "$model" > "$LOG_FILE"
+    start_capture_to_fifo
+    _tab='	'
+    "$BIN" stream "$model" "$VAD" "$lang" "${TINYASR_THREADS:-0}" "${TINYASR_LIVE_BEAM:-1}" "$PARTIAL_FILE" < "$FIFO_FILE" 2>>"$LOG_FILE" | \
       while IFS= read -r line; do
         case "$line" in
-          "EV: "*)
-            ev="${line#EV: }"
-            if command -v jq >/dev/null 2>&1; then
-              case "$ev" in
-                *'"commit"'*)
-                  text="$(printf '%s' "$ev" | jq -r '[.[] | select(.type=="commit") | .words[]?.text] | join(" ")' 2>/dev/null || true)"
-                  if [ -n "$text" ]; then
-                    rm -f "$PARTIAL_FILE"
-                    printf 'COMMIT: %s\n' "$text" >> "$log_file"
-                    type_text "${text} "
-                  fi
-                  ;;
-              esac
-              case "$ev" in
-                *'"partial"'*)
-                  pt="$(printf '%s' "$ev" | jq -r '[.[] | select(.type=="partial") | ((.open // []) + (.tail // [])) | .[]?.text] | join(" ")' 2>/dev/null || true)"
-                  if [ -n "$pt" ]; then
-                    printf '%s' "$pt" > "${PARTIAL_FILE}.tmp"
-                    mv -f "${PARTIAL_FILE}.tmp" "$PARTIAL_FILE"
-                  fi
-                  ;;
-              esac
+          "COMMIT${_tab}"*)
+            text="${line#COMMIT${_tab}}"
+            if [ -n "$text" ]; then
+              printf 'COMMIT: %s\n' "$text" >> "$LOG_FILE"
+              type_text "${text} "
             fi
             ;;
         esac
       done
-    rm -f "$PARTIAL_FILE"
+    wait 2>/dev/null || true
     ;;
   toggle)
-    if pid="$(get_pid 2>/dev/null)"; then
-      if [ -r "${STATE_DIR}/active_mode" ] && [ "$(cat "${STATE_DIR}/active_mode" 2>/dev/null)" = "live" ]; then
-        stop_group "$pid"
-        rm -f "$PID_FILE" "${STATE_DIR}/active_mode" "$PARTIAL_FILE"
-        printf '{"recording": false, "lang": "%s", "mode": "%s", "langs": %s, "text": "", "partial": ""}\n' "$lang" "$mode" "$(langs_json)"
-        exit 0
-      fi
-
-      kill -INT "$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+    if worker_pid="$(get_pid_file "$WORKER_PID_FILE" 2>/dev/null)"; then
       i=0
-      while [ "$i" -lt 30 ] && kill -0 "$pid" 2>/dev/null; do
-        sleep 0.05
+      while [ "$i" -lt 25 ] && [ ! -r "$CAP_PID_FILE" ] && kill -0 "$worker_pid" 2>/dev/null; do
+        sleep 0.02
         i=$((i + 1))
       done
-      rm -f "$PID_FILE" "${STATE_DIR}/active_mode"
-
-      if [ ! -s "$WAV_FILE" ]; then
-        printf '{"recording": false, "lang": "%s", "mode": "%s", "langs": %s, "text": "", "error": "too short"}\n' "$lang" "$mode" "$(langs_json)"
-        exit 0
+      if cap_pid="$(get_pid_file "$CAP_PID_FILE" 2>/dev/null)"; then
+        kill -TERM "$cap_pid" 2>/dev/null || true
       fi
 
-      pcm="$(mktemp "${STATE_DIR}/audio.XXXXXX.f32")"
-      trap 'rm -f "$pcm"' EXIT
-
-      if ! ffmpeg -y -loglevel error -i "$WAV_FILE" -af "highpass=f=80,dynaudnorm" -f f32le -ar 16000 -ac 1 "$pcm" 2>/dev/null; then
-        printf '{"recording": false, "lang": "%s", "mode": "%s", "langs": %s, "text": "", "error": "decode failed"}\n' "$lang" "$mode" "$(langs_json)"
-        exit 0
+      i=0
+      while [ "$i" -lt 250 ] && kill -0 "$worker_pid" 2>/dev/null; do
+        sleep 0.02
+        i=$((i + 1))
+      done
+      if kill -0 "$worker_pid" 2>/dev/null; then
+        stop_group "$worker_pid"
       fi
 
-      model="$(model_for "$lang")"
-      out="$("$BIN" "$model" "$VAD" "$lang" "$pcm" 4 2>/dev/null || true)"
-      if command -v jq >/dev/null 2>&1; then
-        text="$(printf '%s\n' "$out" | sed -nE 's/^(CHUNK|FINAL): //p' | jq -rs 'add // [] | map(.text) | join(" ")' 2>/dev/null || true)"
-      else
-        text="$(printf '%s\n' "$out" | sed -nE 's/^(CHUNK|FINAL): //p' | grep -oE '"text":"[^"]*"' | sed 's/^"text":"//; s/"$//' | paste -sd ' ' - || true)"
+      active_mode="$(read_trimmed "$ACTIVE_MODE_FILE" || printf 'clip')"
+      text=""
+      if [ "$active_mode" = "clip" ] && [ -r "$CLIP_OUT_FILE" ]; then
+        text="$(read_trimmed "$CLIP_OUT_FILE" || true)"
       fi
-
-      if [ -n "$text" ]; then
-        type_text "${text} "
-      fi
-      esc="$(json_escape "$text")"
-      printf '{"recording": false, "lang": "%s", "mode": "%s", "langs": %s, "text": "%s"}\n' "$lang" "$mode" "$(langs_json)" "$esc"
+      rm -f "$WORKER_PID_FILE" "$CAP_PID_FILE" "$ACTIVE_MODE_FILE" "$PARTIAL_FILE" "$CLIP_OUT_FILE" "$FIFO_FILE"
+      emit_state "false" "$lang" "$mode" "$text" ""
     else
-      mkdir -p "$STATE_DIR"
-      printf '%s' "$mode" > "${STATE_DIR}/active_mode"
-      if [ "$mode" = "live" ]; then
-        start_detached_live
-      else
-        start_clip_record
+      if [ ! -x "$BIN" ]; then
+        emit_state "false" "$lang" "$mode" "" "" "missing herdr_tinyasr binary"
+        exit 1
       fi
-      printf '{"recording": true, "lang": "%s", "mode": "%s", "langs": %s, "text": ""}\n' "$lang" "$mode" "$(langs_json)"
+      mkdir -p "$STATE_DIR"
+      printf '%s' "$mode" > "$ACTIVE_MODE_FILE"
+      if [ "$mode" = "live" ]; then
+        start_detached_worker "live-worker"
+      else
+        start_detached_worker "clip-worker"
+      fi
+      emit_state "true" "$lang" "$mode" "" ""
     fi
     ;;
 esac

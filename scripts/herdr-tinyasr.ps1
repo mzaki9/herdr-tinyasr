@@ -7,14 +7,13 @@ $ErrorActionPreference = "SilentlyContinue"
 
 $DataDir = Join-Path $env:USERPROFILE ".local\share\tinyasr"
 $StateDir = Join-Path $env:TEMP "herdr-tinyasr"
-$PidFile = Join-Path $StateDir "rec.pid"
-$WavFile = Join-Path $StateDir "rec.wav"
+$PidFile = Join-Path $StateDir "worker.pid"
+$RawFile = Join-Path $StateDir "rec.f32"
 $PartialFile = Join-Path $StateDir "partial.txt"
 $LangFile = Join-Path $DataDir "lang"
 $ModeFile = Join-Path $DataDir "mode"
 $ActiveModeFile = Join-Path $StateDir "active_mode"
-$Bin = Join-Path $DataDir "run_tinyasr.exe"
-$StreamBin = Join-Path $DataDir "stream_tinyasr.exe"
+$Bin = Join-Path $DataDir "herdr_tinyasr.exe"
 $Vad = Join-Path $DataDir "silero_vad.onnx"
 
 function Get-AvailableLangs {
@@ -79,15 +78,18 @@ function Get-AudioDevice {
   return "audio=Microphone"
 }
 
-function Emit-State([bool]$Rec, [string]$Lang, [string]$Mode, [string]$Text = "", [string]$Partial = "") {
-  @{
+function Emit-State([bool]$Rec, [string]$Lang, [string]$Mode, [string]$Text = "", [string]$Partial = "", [string]$ErrorMsg = "") {
+  $obj = @{
     recording = $Rec
     lang = $Lang
     mode = $Mode
     langs = @(Get-AvailableLangs)
+    state_dir = $StateDir
     text = $Text
     partial = $Partial
-  } | ConvertTo-Json -Compress
+  }
+  if ($ErrorMsg) { $obj.error = $ErrorMsg }
+  $obj | ConvertTo-Json -Compress
 }
 
 $lang = Get-Lang
@@ -99,7 +101,6 @@ switch ($Action) {
     $partial = ""
     if ($rec -and (Test-Path $PartialFile)) {
       $partial = ((Get-Content -Raw $PartialFile) -replace "\r?\n", " ").Trim()
-      if ($partial.Length -gt 120) { $partial = $partial.Substring($partial.Length - 120) }
     }
     Emit-State -Rec $rec -Lang $lang -Mode $mode -Partial $partial
   }
@@ -136,33 +137,19 @@ switch ($Action) {
     Remove-Item -Force -Path $PartialFile
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = "cmd.exe"
-    $psi.Arguments = "/c ffmpeg -loglevel error -f dshow -i `"$dev`" -ar 16000 -ac 1 -f f32le - | `"$StreamBin`" `"$model`" `"$Vad`" `"$lang`" 4 1"
+    $psi.Arguments = "/c ffmpeg -loglevel error -f dshow -i `"$dev`" -ar 16000 -ac 1 -f f32le - | `"$Bin`" stream `"$model`" `"$Vad`" `"$lang`" 0 1 `"$PartialFile`""
     $psi.RedirectStandardOutput = $true
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $p = [System.Diagnostics.Process]::Start($psi)
     while (-not $p.StandardOutput.EndOfStream) {
       $line = $p.StandardOutput.ReadLine()
-      if ($line -and $line.StartsWith("EV: ")) {
-        $ev = $line.Substring(4) | ConvertFrom-Json
-        foreach ($item in $ev) {
-          if ($item.type -eq "commit" -and $item.words) {
-            $txt = (($item.words | ForEach-Object { $_.text }) -join " ").Trim()
-            if ($txt) {
-              Remove-Item -Force -Path $PartialFile
-              Send-Text ($txt + " ")
-            }
-          } elseif ($item.type -eq "partial") {
-            $all = @()
-            if ($item.open) { $all += $item.open }
-            if ($item.tail) { $all += $item.tail }
-            $pt = (($all | ForEach-Object { $_.text }) -join " ").Trim()
-            if ($pt) { Set-Content -NoNewline -Path $PartialFile -Value $pt }
-          }
-        }
+      if ($line -and $line.StartsWith("COMMIT`t")) {
+        $txt = $line.Substring(7).Trim()
+        if ($txt) { Send-Text ($txt + " ") }
       }
     }
-    Remove-Item -Force -Path $PartialFile
+    Remove-Item -Force -Path $PartialFile, $PidFile
   }
   "toggle" {
     $recPid = Get-RecPid
@@ -174,35 +161,31 @@ switch ($Action) {
         Emit-State -Rec $false -Lang $lang -Mode $mode
         break
       }
-      if (-not (Test-Path $WavFile) -or (Get-Item $WavFile).Length -lt 1000) {
+      if (-not (Test-Path $RawFile) -or (Get-Item $RawFile).Length -lt 4000) {
+        Remove-Item -Force -Path $RawFile
         Emit-State -Rec $false -Lang $lang -Mode $mode
         break
       }
-      $pcm = Join-Path $StateDir "audio.f32"
-      & ffmpeg -y -loglevel error -i $WavFile -af "highpass=f=80,dynaudnorm" -f f32le -ar 16000 -ac 1 $pcm
       $model = Get-ModelFor $lang
-      $out = & $Bin $model $Vad $lang $pcm 4
-      Remove-Item -Force -Path $pcm
-      $words = New-Object System.Collections.Generic.List[string]
-      foreach ($line in $out) {
-        if ($line -match '^(CHUNK|FINAL): (.*)$') {
-          $arr = $Matches[2] | ConvertFrom-Json
-          foreach ($w in $arr) { if ($w.text) { $words.Add($w.text) } }
-        }
-      }
-      $text = ($words -join " ").Trim()
+      $out = & $Bin clip $model $Vad $lang 0 0 $RawFile
+      Remove-Item -Force -Path $RawFile
+      $text = (($out | Where-Object { $_ }) -join " ").Trim()
       if ($text) { Send-Text ($text + " ") }
       Emit-State -Rec $false -Lang $lang -Mode $mode -Text $text
     } else {
+      if (-not (Test-Path $Bin)) {
+        Emit-State -Rec $false -Lang $lang -Mode $mode -ErrorMsg "missing herdr_tinyasr.exe binary"
+        exit 1
+      }
       New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
       Set-Content -NoNewline -Path $ActiveModeFile -Value $mode
       if ($mode -eq "live") {
         $p = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" live-worker" -WindowStyle Hidden -PassThru
         Set-Content -NoNewline -Path $PidFile -Value $p.Id
       } else {
-        Remove-Item -Force -Path $WavFile
+        Remove-Item -Force -Path $RawFile
         $dev = Get-AudioDevice
-        $p = Start-Process -FilePath "ffmpeg" -ArgumentList "-y -loglevel error -f dshow -i `"$dev`" -ar 16000 -ac 1 `"$WavFile`"" -WindowStyle Hidden -PassThru
+        $p = Start-Process -FilePath "ffmpeg" -ArgumentList "-y -loglevel error -f dshow -i `"$dev`" -ar 16000 -ac 1 -f f32le `"$RawFile`"" -WindowStyle Hidden -PassThru
         Set-Content -NoNewline -Path $PidFile -Value $p.Id
       }
       Emit-State -Rec $true -Lang $lang -Mode $mode

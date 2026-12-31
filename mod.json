@@ -1,1 +1,15 @@
-{ "place": "none" }
+{
+  "place": "none",
+  "palette": [
+    {
+      "title": "Dictate: Toggle recording",
+      "command": "dictate.toggle",
+      "words": "voice mic speech asr"
+    },
+    {
+      "title": "Dictate: Toggle clip/live mode",
+      "command": "dictate.mode",
+      "words": "voice mic speech asr"
+    }
+  ]
+}

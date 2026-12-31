@@ -1,9 +1,29 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { exec, theme, openOverlay, closeOverlay, props, shared, setShared, window as appWindow } from "herdr";
+import {
+  checking,
+  exec,
+  theme,
+  openOverlay,
+  closeOverlay,
+  props,
+  shared,
+  setShared,
+  window as appWindow,
+  readTextFile,
+  watchFolder,
+  nextCommand,
+} from "herdr";
 
 const LANG_KEY = "dictate.lang";
+const REC_KEY = "dictate.recording";
+const STATE_DIR_KEY = "dictate.stateDir";
 const stop = (_e, cx) => { if (cx && cx.stop_propagation) cx.stop_propagation(); };
+
+const joinPath = (dir, name) => {
+  const sep = dir.includes("\\") ? "\\" : "/";
+  return dir.endsWith(sep) ? dir + name : dir + sep + name;
+};
 
 const runHelper = (args, timeout) => {
   if (appWindow()?.platform === "windows") {
@@ -32,8 +52,11 @@ export default class Dictate extends View {
     this.lang = "en";
     this.langs = ["en"];
     this.mode = "clip";
+    this.stateDir = "";
     this.partial = "";
-    this.polling = false;
+    this.watching = false;
+    this.watch = null;
+    this.closing = false;
   }
 
   init(_props, cx) {
@@ -44,27 +67,47 @@ export default class Dictate extends View {
     this.overlayId = p?.overlay ?? null;
     if (Array.isArray(p?.langs) && p.langs.length > 0) this.langs = p.langs;
     if (typeof p?.lang === "string" && p.lang) this.lang = p.lang;
+    if (typeof p?.stateDir === "string" && p.stateDir) this.stateDir = p.stateDir;
+
+    if (checking()) return;
 
     if (this.role === "preview") {
       this.recording = true;
       this.mode = "live";
-      this.startPreviewPoll(cx);
+      this.startPreviewWatch(cx);
     } else if (this.role === "langs") {
-      this.syncStatus(cx);
+      const hasProps = Array.isArray(p?.langs) && p.langs.length > 0 && typeof p?.lang === "string" && p.lang.length > 0;
+      if (!hasProps) this.syncStatus(cx);
     } else {
+      this.startCommandLoop(cx);
       this.syncStatus(cx);
+    }
+  }
+
+  async close() {
+    this.closing = true;
+    if (this.watch) {
+      this.watch.cancel();
+      this.watch = null;
     }
   }
 
   applyState(raw) {
     const data = JSON.parse((raw || "{}").trim());
-    if (typeof data.recording === "boolean") this.recording = data.recording;
+    if (typeof data.recording === "boolean") {
+      this.recording = data.recording;
+      if (this.role === "bar") setShared(REC_KEY, data.recording);
+    }
     if (typeof data.lang === "string" && data.lang) {
       this.lang = data.lang;
       if (this.role === "bar") setShared(LANG_KEY, data.lang);
     }
     if (Array.isArray(data.langs) && data.langs.length > 0) this.langs = data.langs;
     if (typeof data.mode === "string") this.mode = data.mode;
+    if (typeof data.state_dir === "string" && data.state_dir) {
+      this.stateDir = data.state_dir;
+      if (this.role === "bar") setShared(STATE_DIR_KEY, data.state_dir);
+    }
     if (typeof data.partial === "string") this.partial = data.partial;
   }
 
@@ -73,11 +116,17 @@ export default class Dictate extends View {
     return (typeof s === "string" && s.length > 0) ? s : this.lang;
   }
 
+  currentStateDir() {
+    if (this.stateDir) return this.stateDir;
+    const s = shared(STATE_DIR_KEY);
+    return typeof s === "string" ? s : "";
+  }
+
   openPreview() {
     if (this.popupId) return;
     this.popupId = openOverlay({
       mod: "dictate",
-      props: { role: "preview" },
+      props: { role: "preview", stateDir: this.currentStateDir() },
       kind: "window",
       key: "dictate-preview",
       frame: "none",
@@ -121,22 +170,84 @@ export default class Dictate extends View {
     if (this.overlayId) closeOverlay(this.overlayId);
   }
 
-  startPreviewPoll(cx) {
-    if (this.polling) return;
-    this.polling = true;
+  startCommandLoop(cx) {
     cx.spawn(async (cx) => {
+      for (;;) {
+        let cmd;
+        try {
+          cmd = await nextCommand();
+        } catch {
+          break;
+        }
+        if (this.closing) break;
+        if (cmd === "toggle") this.toggleRecord(cx);
+        else if (cmd === "mode") this.toggleMode(cx);
+      }
+    });
+  }
+
+  startPreviewWatch(cx) {
+    if (this.watching) return;
+    this.watching = true;
+    cx.spawn(async (cx) => {
+      let useFallbackPoll = false;
       try {
-        while (this.recording) {
+        let stateDir = this.currentStateDir();
+        if (!stateDir) {
           try {
             const r = await runHelper(["status"], 2000);
             this.applyState(r?.stdout);
-            if (!this.recording) break;
-            cx.notify();
+            stateDir = this.currentStateDir();
           } catch {}
-          await cx.sleep(220);
+        }
+        if (!stateDir || !this.recording) return;
+
+        const partialPath = joinPath(stateDir, "partial.txt");
+        const pidPath = joinPath(stateDir, "worker.pid");
+
+        while (!this.closing && this.recording) {
+          let changed = false;
+          try {
+            const pidText = await readTextFile(pidPath);
+            if (!pidText || !pidText.trim()) {
+              this.recording = false;
+              break;
+            }
+          } catch {}
+
+          try {
+            const pt = await readTextFile(partialPath);
+            const nextPartial = (pt || "").replace(/\r?\n/g, " ").trim();
+            if (nextPartial !== this.partial) {
+              this.partial = nextPartial;
+              changed = true;
+            }
+          } catch {}
+
+          if (changed) cx.notify();
+
+          if (this.closing || !this.recording) break;
+
+          if (!useFallbackPoll) {
+            try {
+              this.watch = watchFolder(stateDir);
+              await this.watch;
+              this.watch = null;
+            } catch {
+              this.watch = null;
+              useFallbackPoll = true;
+            }
+          }
+          if (useFallbackPoll && !this.closing && this.recording) {
+            await cx.sleep(300);
+          }
         }
       } finally {
-        this.polling = false;
+        if (this.watch) {
+          this.watch.cancel();
+          this.watch = null;
+        }
+        this.watching = false;
         if (this.overlayId) closeOverlay(this.overlayId);
       }
     });
@@ -147,9 +258,10 @@ export default class Dictate extends View {
       try {
         const r = await runHelper(["status"], 3000);
         this.applyState(r?.stdout);
-      } catch (e) {
+      } catch {
         this.recording = false;
         this.partial = "";
+        if (this.role === "bar") setShared(REC_KEY, false);
       } finally {
         this.busy = false;
         if (this.role === "bar" && this.recording && this.mode === "live") this.openPreview();
@@ -168,7 +280,7 @@ export default class Dictate extends View {
         this.applyState(r?.stdout);
         if (this.recording && this.mode === "live") this.openPreview();
         else this.closePreview();
-      } catch (e) {
+      } catch {
         try {
           const s = await runHelper(["status"], 3000);
           this.applyState(s?.stdout);
@@ -187,7 +299,7 @@ export default class Dictate extends View {
       try {
         const r = await runHelper(["toggle-mode"], 3000);
         this.applyState(r?.stdout);
-      } catch (e) {}
+      } catch {}
       cx.notify();
     });
   }
@@ -325,9 +437,10 @@ export default class Dictate extends View {
           .active((s) => s.bg(t.selected))
           .on_mouse_down("left", stop)
           .on_click((_e, cx) => this.toggleRecord(cx))
-          .when(isRec || isBusy, (el) =>
-            el.child(div().size(6).rounded(3).flex_none().bg(dotCol))
-          )
+          .when(isRec || isBusy, (el) => {
+            const dot = div().size(6).rounded(3).flex_none().bg(dotCol);
+            return el.child(isRec ? dot.loop("opacity", { from: 0.45, to: 1, period: 1000 }) : dot);
+          })
           .when(!isRec && !isBusy, (el) =>
             el.child(svg("mods/dictate/mic.svg").size(12).flex_none())
           )
